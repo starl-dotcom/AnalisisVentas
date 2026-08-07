@@ -35,11 +35,12 @@ namespace AnalisisVentas.Worker
                         var apiExtractor = scope.ServiceProvider.GetRequiredService<IApiExtractor>();
                         var databaseExtractor = scope.ServiceProvider.GetRequiredService<IDatabaseExtractor>();
                         var dataLoader = scope.ServiceProvider.GetRequiredService<DataLoader>();
+                        var dimensionLoader = scope.ServiceProvider.GetRequiredService<DimensionLoader>();
 
                         // 1. Iniciar tareas de extracción simultáneamente (Paralelismo y Rendimiento)
                         var csvTask = csvExtractor.ExtractAllAsync();
                         var apiTask = apiExtractor.ExtractAllAsync();
-                        var dbTask  = databaseExtractor.ExtractHistoricalSalesAsync();
+                        var dbTask  = databaseExtractor.ExtractAllAsync();
 
                         // 2. Esperar a que las 3 fuentes completen
                         await Task.WhenAll(csvTask, apiTask, dbTask);
@@ -51,16 +52,20 @@ namespace AnalisisVentas.Worker
                         // 3. Cargar en Staging
                         await dataLoader.SaveStagingFilesAsync(csvResult, apiResult, dbResult);
 
+                        // 4. Cargar Dimensiones en AnalisisVentasDWH
+                        await dimensionLoader.LoadDimensionsAsync(csvResult, apiResult, dbResult);
+
                         stopwatch.Stop();
                         _logger.LogInformation("==================================================================");
-                        _logger.LogInformation(" PROCESO DE EXTRACCIÓN COMPLETADO CON ÉXITO");
-                        _logger.LogInformation(" Tiempo Total de Extracción: {ElapsedMs} ms", stopwatch.ElapsedMilliseconds);
+                        _logger.LogInformation(" PROCESO DE EXTRACCIÓN Y CARGA COMPLETADO CON ÉXITO");
+                        _logger.LogInformation(" Tiempo Total: {ElapsedMs} ms", stopwatch.ElapsedMilliseconds);
                         _logger.LogInformation(" Resumen de Registros Extraídos:");
                         _logger.LogInformation(" CSV: {Customers} clientes, {Products} productos, {Orders} órdenes", 
                             csvResult.Customers.Count(), csvResult.Products.Count(), csvResult.Orders.Count());
                         _logger.LogInformation(" API REST: {Products} productos, {Customers} clientes", 
                             apiResult.Products.Count(), apiResult.Customers.Count());
-                        _logger.LogInformation(" BD Relacional: {Sales} ventas históricas", dbResult.Count());
+                        _logger.LogInformation(" BD Relacional: {Sales} ventas, {Clientes} clientes, {Productos} productos", 
+                            dbResult.Sales.Count(), dbResult.Clientes.Count(), dbResult.Productos.Count());
                         _logger.LogInformation("==================================================================");
                     }
                 }

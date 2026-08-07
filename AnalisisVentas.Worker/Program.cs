@@ -8,15 +8,23 @@ using AnalisisVentas.Worker.Extractors;
 using AnalisisVentas.Worker.Loaders;
 using AnalisisVentas.Worker;
 
+using AnalisisVentas.Data.Persistence.Repositories.Dwh;
+
 var host = Host.CreateDefaultBuilder(args)
     .ConfigureServices((context, services) =>
     {
         var connectionString = context.Configuration.GetConnectionString("DbAnalisisContext");
+        var dwhConnectionString = context.Configuration.GetConnectionString("DbDwhContext");
 
-        // Registrar EF Core DbContext
+        // Registrar EF Core DbContexts
         services.AddDbContext<DbAnalisisContext>(options =>
         {
             options.UseSqlServer(connectionString);
+        });
+
+        services.AddDbContext<DbDwhContext>(options =>
+        {
+            options.UseSqlServer(dwhConnectionString);
         });
 
         // Registrar Repositorios (Persistence)
@@ -26,12 +34,14 @@ var host = Host.CreateDefaultBuilder(args)
             client.Timeout = TimeSpan.FromSeconds(30);
         });
         services.AddScoped<IDbRepository, DbRepository>();
+        services.AddScoped<IDwhRepository, DwhRepository>();
 
         // Registrar Extractores y Loaders (Worker)
         services.AddScoped<ICsvExtractor, CsvExtractor>();
         services.AddScoped<IApiExtractor, ApiExtractor>();
         services.AddScoped<IDatabaseExtractor, DatabaseExtractor>();
         services.AddScoped<DataLoader>();
+        services.AddScoped<DimensionLoader>();
 
         // Registrar Worker Service (.NET 8 BackgroundService)
         services.AddHostedService<Worker>();

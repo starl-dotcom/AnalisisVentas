@@ -23,7 +23,7 @@ namespace AnalisisVentas.Worker.Loaders
         public async Task SaveStagingFilesAsync(
             (IEnumerable<Customer> Customers, IEnumerable<Product> Products, IEnumerable<Order> Orders, IEnumerable<OrderDetail> Details) csvData,
             (IEnumerable<ApiProduct> Products, IEnumerable<ApiCustomer> Customers) apiData,
-            IEnumerable<HistoricalSale> dbData)
+            (IEnumerable<HistoricalSale> Sales, IEnumerable<Cliente> Clientes, IEnumerable<Producto> Productos, IEnumerable<Categoria> Categorias) dbData)
         {
             _logger.LogInformation("--- Guardando Datos Extraídos en Archivos de Staging ---");
 
@@ -40,7 +40,10 @@ namespace AnalisisVentas.Worker.Loaders
             await File.WriteAllTextAsync(Path.Combine(_stagingFolderPath, "staging_api_customers.json"), JsonSerializer.Serialize(apiData.Customers, options));
 
             // 3. Guardar Datos de BD Relacional Externa
-            await File.WriteAllTextAsync(Path.Combine(_stagingFolderPath, "staging_db_historical_sales.json"), JsonSerializer.Serialize(dbData, options));
+            await File.WriteAllTextAsync(Path.Combine(_stagingFolderPath, "staging_db_historical_sales.json"), JsonSerializer.Serialize(dbData.Sales, options));
+            await File.WriteAllTextAsync(Path.Combine(_stagingFolderPath, "staging_db_clientes.json"), JsonSerializer.Serialize(dbData.Clientes, options));
+            await File.WriteAllTextAsync(Path.Combine(_stagingFolderPath, "staging_db_productos.json"), JsonSerializer.Serialize(dbData.Productos, options));
+            await File.WriteAllTextAsync(Path.Combine(_stagingFolderPath, "staging_db_categorias.json"), JsonSerializer.Serialize(dbData.Categorias, options));
 
             // 4. Guardar Resumen de Metadatos de Staging
             var stagingSummary = new
@@ -60,7 +63,10 @@ namespace AnalisisVentas.Worker.Loaders
                 },
                 BdExterna = new
                 {
-                    VentasHistoricas = dbData.Count()
+                    VentasHistoricas = dbData.Sales.Count(),
+                    Clientes = dbData.Clientes.Count(),
+                    Productos = dbData.Productos.Count(),
+                    Categorias = dbData.Categorias.Count()
                 }
             };
 
