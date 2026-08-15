@@ -35,16 +35,7 @@ namespace AnalisisVentas.Data.Persistence.Repositories.Db
         public async Task<IEnumerable<Producto>> GetProductosAsync()
             => await _context.Productos.AsNoTracking().ToListAsync();
 
-        public async Task<IEnumerable<Venta>> GetVentasAsync()
-            => await _context.Ventas.AsNoTracking().ToListAsync();
-
-        public async Task<IEnumerable<DetalleVenta>> GetDetallesVentaAsync()
-            => await _context.DetallesVenta.AsNoTracking().ToListAsync();
-
         public async Task<IEnumerable<Categoria>> GetCategoriasAsync()
             => await _context.Categoria.AsNoTracking().ToListAsync();
-
-        public async Task<IEnumerable<FuenteDato>> GetFuentesDatosAsync()
-            => await _context.FuenteDatos.AsNoTracking().ToListAsync();
     }
 }

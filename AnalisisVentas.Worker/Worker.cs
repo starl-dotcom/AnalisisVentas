@@ -28,54 +28,95 @@ namespace AnalisisVentas.Worker
 
                 try
                 {
-                    // Crear un Scope para resolver DbContext y Extractores de forma limpia 
                     using (var scope = _scopeFactory.CreateScope())
                     {
-                        var csvExtractor = scope.ServiceProvider.GetRequiredService<ICsvExtractor>();
-                        var apiExtractor = scope.ServiceProvider.GetRequiredService<IApiExtractor>();
+                        var csvExtractor      = scope.ServiceProvider.GetRequiredService<ICsvExtractor>();
+                        var apiExtractor      = scope.ServiceProvider.GetRequiredService<IApiExtractor>();
                         var databaseExtractor = scope.ServiceProvider.GetRequiredService<IDatabaseExtractor>();
-                        var dataLoader = scope.ServiceProvider.GetRequiredService<DataLoader>();
-                        var dimensionLoader = scope.ServiceProvider.GetRequiredService<DimensionLoader>();
+                        var dwhRepository     = scope.ServiceProvider.GetRequiredService<IDwhRepository>();
+                        var dataLoader        = scope.ServiceProvider.GetRequiredService<DataLoader>();
+                        var dimensionLoader   = scope.ServiceProvider.GetRequiredService<DimensionLoader>();
+                        var factLoader        = scope.ServiceProvider.GetRequiredService<FactLoader>();
 
-                        // 1. Iniciar tareas de extracción simultáneamente (Paralelismo y Rendimiento)
+                        // ── FASE 1: EXTRACCIÓN ──
                         var csvTask = csvExtractor.ExtractAllAsync();
                         var apiTask = apiExtractor.ExtractAllAsync();
                         var dbTask  = databaseExtractor.ExtractAllAsync();
 
-                        // 2. Esperar a que las 3 fuentes completen
                         await Task.WhenAll(csvTask, apiTask, dbTask);
 
                         var csvResult = await csvTask;
                         var apiResult = await apiTask;
                         var dbResult  = await dbTask;
 
-                        // 3. Cargar en Staging
+                        // Reportar estado de cada fuente 
+                        ReportExtractionStatus("CSV", csvResult.IsSuccess, csvResult.ErrorMessage);
+                        ReportExtractionStatus("API REST", apiResult.IsSuccess, apiResult.ErrorMessage);
+                        ReportExtractionStatus("BD Relacional", dbResult.IsSuccess, dbResult.ErrorMessage);
+
+                        // ── FASE 2: STAGING ──
                         await dataLoader.SaveStagingFilesAsync(csvResult, apiResult, dbResult);
 
-                        // 4. Cargar Dimensiones en AnalisisVentasDWH
-                        await dimensionLoader.LoadDimensionsAsync(csvResult, apiResult, dbResult);
+                        // ── FASE 3: CARGA AL DWH ──
+                        using (var transaction = await dwhRepository.BeginTransactionAsync())
+                        {
+                            try
+                            {
+                                await dwhRepository.ClearDataWarehouseAsync();
+                                await dimensionLoader.LoadDimensionsAsync(csvResult, apiResult, dbResult);
+                                await factLoader.LoadFactsAsync(csvResult, apiResult, dbResult);
+
+                                await transaction.CommitAsync(stoppingToken);
+                                _logger.LogInformation("Transacción del DWH confirmada (COMMIT). Carga atómica completada.");
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogError(ex, "Error durante la carga al DWH. Ejecutando ROLLBACK...");
+                                await transaction.RollbackAsync(stoppingToken);
+                                _logger.LogWarning("ROLLBACK completado. El DWH mantiene su estado anterior intacto.");
+                                throw; 
+                            }
+                        }
 
                         stopwatch.Stop();
                         _logger.LogInformation("==================================================================");
-                        _logger.LogInformation(" PROCESO DE EXTRACCIÓN Y CARGA COMPLETADO CON ÉXITO");
+                        _logger.LogInformation(" PROCESO DE EXTRACCIÓN Y CARGA COMPLETADO");
                         _logger.LogInformation(" Tiempo Total: {ElapsedMs} ms", stopwatch.ElapsedMilliseconds);
-                        _logger.LogInformation(" Resumen de Registros Extraídos:");
-                        _logger.LogInformation(" CSV: {Customers} clientes, {Products} productos, {Orders} órdenes", 
+                        _logger.LogInformation(" Estado de Fuentes:");
+                        _logger.LogInformation("   CSV:           {Status}", csvResult.IsSuccess ? "OK" : "FALLÓ");
+                        _logger.LogInformation("   API REST:      {Status}", apiResult.IsSuccess ? "OK" : "FALLÓ");
+                        _logger.LogInformation("   BD Relacional: {Status}", dbResult.IsSuccess ? "OK" : "FALLÓ");
+                        _logger.LogInformation(" Registros Extraídos:");
+                        _logger.LogInformation("   CSV: {Customers} clientes, {Products} productos, {Orders} órdenes", 
                             csvResult.Customers.Count(), csvResult.Products.Count(), csvResult.Orders.Count());
-                        _logger.LogInformation(" API REST: {Products} productos, {Customers} clientes", 
+                        _logger.LogInformation("   API REST: {Products} productos, {Customers} clientes", 
                             apiResult.Products.Count(), apiResult.Customers.Count());
-                        _logger.LogInformation(" BD Relacional: {Sales} ventas, {Clientes} clientes, {Productos} productos", 
+                        _logger.LogInformation("   BD Relacional: {Sales} ventas, {Clientes} clientes, {Productos} productos", 
                             dbResult.Sales.Count(), dbResult.Clientes.Count(), dbResult.Productos.Count());
                         _logger.LogInformation("==================================================================");
                     }
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, " Ocurrió un error crítico durante el proceso de extracción ETL");
+                    _logger.LogError(ex, "Ocurrió un error crítico durante el proceso de extracción ETL");
                 }
 
                 _logger.LogInformation("Próxima ejecución del ciclo ETL en 60 segundos...");
                 await Task.Delay(TimeSpan.FromSeconds(60), stoppingToken);
+            }
+        }
+
+        // Reporta el estado de una fuente de extracción, distinguiendo "sin datos" de "fallo real".
+        private void ReportExtractionStatus(string sourceName, bool isSuccess, string? errorMessage)
+        {
+            if (isSuccess)
+            {
+                _logger.LogInformation("Fuente {Source}: Extracción exitosa.", sourceName);
+            }
+            else
+            {
+                _logger.LogWarning("Fuente {Source}: FALLÓ la extracción. Error: {Error}. " +
+                    "Los datos de esta fuente se omitirán en la carga.", sourceName, errorMessage ?? "Desconocido");
             }
         }
     }

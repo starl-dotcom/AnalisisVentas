@@ -8,11 +8,16 @@ using AnalisisVentas.Worker.Extractors;
 using AnalisisVentas.Worker.Loaders;
 using AnalisisVentas.Worker;
 
+using AnalisisVentas.Data.DTOs;
 using AnalisisVentas.Data.Persistence.Repositories.Dwh;
 
 var host = Host.CreateDefaultBuilder(args)
     .ConfigureServices((context, services) =>
     {
+        // Registrar Opciones Tipadas 
+        services.Configure<CsvSettings>(context.Configuration.GetSection("CsvSettings"));
+        services.Configure<ApiSettings>(context.Configuration.GetSection("ApiSettings"));
+
         var connectionString = context.Configuration.GetConnectionString("DbAnalisisContext");
         var dwhConnectionString = context.Configuration.GetConnectionString("DbDwhContext");
 
@@ -42,6 +47,7 @@ var host = Host.CreateDefaultBuilder(args)
         services.AddScoped<IDatabaseExtractor, DatabaseExtractor>();
         services.AddScoped<DataLoader>();
         services.AddScoped<DimensionLoader>();
+        services.AddScoped<FactLoader>();
 
         // Registrar Worker Service (.NET 8 BackgroundService)
         services.AddHostedService<Worker>();

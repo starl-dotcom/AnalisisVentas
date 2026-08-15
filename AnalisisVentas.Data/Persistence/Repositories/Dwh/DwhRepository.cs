@@ -1,93 +1,94 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using AnalisisVentas.Data.Context;
 using AnalisisVentas.Data.Entities.Dwh.Dimensions;
 using AnalisisVentas.Data.Entities.Dwh.Facts;
 using AnalisisVentas.Data.Interfaces;
+using Microsoft.Extensions.Logging;
 
 namespace AnalisisVentas.Data.Persistence.Repositories.Dwh
 {
     public class DwhRepository : IDwhRepository
     {
         private readonly DbDwhContext _context;
+        private readonly ILogger<DwhRepository> _logger;
 
-        public DwhRepository(DbDwhContext context)
+        public DwhRepository(DbDwhContext context, ILogger<DwhRepository> logger)
         {
             _context = context;
+            _logger = logger;
         }
 
-        public async Task SaveDimFuenteAsync(IEnumerable<DimFuente> dimFuentes)
+        public async Task<IDbContextTransaction> BeginTransactionAsync()
         {
-            var existingIds = await _context.DimFuentes.Select(f => f.IdFuente).ToListAsync();
-            var newFuentes = dimFuentes.Where(f => !existingIds.Contains(f.IdFuente)).ToList();
+            _logger.LogInformation("Iniciando transacción global para el ciclo Clear + Load del DWH...");
+            return await _context.Database.BeginTransactionAsync();
+        }
 
-            if (newFuentes.Any())
+        // Limpia todas las tablas del DWH en orden jerárquico:
+        // primero Fact_Ventas, luego las dimensiones
+        public async Task ClearDataWarehouseAsync()
+        {
+            _logger.LogInformation("Limpiando tablas del Data Warehouse antes de la carga...");
+
+            try
             {
-                await _context.DimFuentes.AddRangeAsync(newFuentes);
+                const string sqlScript = @"
+                    DELETE FROM Fact_Ventas;
+                    DBCC CHECKIDENT ('Fact_Ventas', RESEED, 0);
+                    DELETE FROM Dim_Tiempo;
+                    DELETE FROM Dim_Producto;
+                    DELETE FROM Dim_Cliente;
+                    DELETE FROM Dim_Fuente;";
+
+                await _context.Database.ExecuteSqlRawAsync(sqlScript);
+
+                _logger.LogInformation("Limpieza del Data Warehouse completada. Tablas listas para recarga.");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error al ejecutar la limpieza del Data Warehouse");
+                throw;
+            }
+        }
+
+        public Task SaveDimFuenteAsync(IEnumerable<DimFuente> dimFuentes)
+            => SaveRangeAsync(_context.DimFuentes, dimFuentes);
+
+        public Task SaveDimClienteAsync(IEnumerable<DimCliente> dimClientes)
+            => SaveRangeAsync(_context.DimClientes, dimClientes);
+
+        public Task SaveDimProductoAsync(IEnumerable<DimProducto> dimProductos)
+            => SaveRangeAsync(_context.DimProductos, dimProductos);
+
+        public Task SaveDimTiempoAsync(IEnumerable<DimTiempo> dimTiempos)
+            => SaveRangeAsync(_context.DimTiempos, dimTiempos);
+
+        private async Task SaveRangeAsync<T>(DbSet<T> dbSet, IEnumerable<T> entities) where T : class
+        {
+            var list = entities.ToList();
+            if (list.Any())
+            {
+                await dbSet.AddRangeAsync(list);
                 await _context.SaveChangesAsync();
-            }
-        }
-
-        public async Task SaveDimClienteAsync(IEnumerable<DimCliente> dimClientes)
-        {
-            var existingMap = await _context.DimClientes.ToDictionaryAsync(c => c.IdCliente);
-
-            foreach (var cliente in dimClientes)
-            {
-                if (existingMap.TryGetValue(cliente.IdCliente, out var existing))
-                {
-                    existing.NombreCliente = cliente.NombreCliente;
-                    existing.Email = cliente.Email;
-                    existing.Pais = cliente.Pais;
-                    existing.Ciudad = cliente.Ciudad;
-                }
-                else
-                {
-                    await _context.DimClientes.AddAsync(cliente);
-                }
-            }
-
-            await _context.SaveChangesAsync();
-        }
-
-        public async Task SaveDimProductoAsync(IEnumerable<DimProducto> dimProductos)
-        {
-            var existingMap = await _context.DimProductos.ToDictionaryAsync(p => p.IdProducto);
-
-            foreach (var producto in dimProductos)
-            {
-                if (existingMap.TryGetValue(producto.IdProducto, out var existing))
-                {
-                    existing.NombreProducto = producto.NombreProducto;
-                    existing.Categoria = producto.Categoria;
-                    existing.PrecioUnitarioActual = producto.PrecioUnitarioActual;
-                }
-                else
-                {
-                    await _context.DimProductos.AddAsync(producto);
-                }
-            }
-
-            await _context.SaveChangesAsync();
-        }
-
-        public async Task SaveDimTiempoAsync(IEnumerable<DimTiempo> dimTiempos)
-        {
-            var existingIds = await _context.DimTiempos.Select(t => t.IdTiempo).ToListAsync();
-            var newTiempos = dimTiempos.Where(t => !existingIds.Contains(t.IdTiempo)).ToList();
-
-            if (newTiempos.Any())
-            {
-                await _context.DimTiempos.AddRangeAsync(newTiempos);
-                await _context.SaveChangesAsync();
+                _context.ChangeTracker.Clear();
             }
         }
 
         public async Task SaveFactVentasAsync(IEnumerable<FactVentas> factVentas)
         {
-            if (factVentas.Any())
+            var lista = factVentas.ToList();
+            if (lista.Any())
             {
-                await _context.FactVentas.AddRangeAsync(factVentas);
-                await _context.SaveChangesAsync();
+                // Insertar en lotes de 1000 para evitar timeouts con grandes volúmenes
+                const int batchSize = 1000;
+                for (int i = 0; i < lista.Count; i += batchSize)
+                {
+                    var batch = lista.Skip(i).Take(batchSize);
+                    await _context.FactVentas.AddRangeAsync(batch);
+                    await _context.SaveChangesAsync();
+                    _context.ChangeTracker.Clear(); // Liberar memoria del tracker
+                }
             }
         }
     }

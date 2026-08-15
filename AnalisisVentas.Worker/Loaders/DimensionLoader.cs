@@ -1,4 +1,6 @@
 using System.Globalization;
+using AnalisisVentas.Data.Common;
+using AnalisisVentas.Data.DTOs;
 using AnalisisVentas.Data.Interfaces;
 using AnalisisVentas.Data.Entities.Dwh.Dimensions;
 using AnalisisVentas.Data.Entities.Csv;
@@ -19,141 +21,207 @@ namespace AnalisisVentas.Worker.Loaders
         }
 
         public async Task LoadDimensionsAsync(
-            (IEnumerable<Customer> Customers, IEnumerable<Product> Products, IEnumerable<Order> Orders, IEnumerable<OrderDetail> Details) csvData,
-            (IEnumerable<ApiProduct> Products, IEnumerable<ApiCustomer> Customers) apiData,
-            (IEnumerable<HistoricalSale> Sales, IEnumerable<Cliente> Clientes, IEnumerable<Producto> Productos, IEnumerable<Categoria> Categorias) dbData)
+            CsvExtractionResult csvData,
+            ApiExtractionResult apiData,
+            DbExtractionResult dbData)
         {
             _logger.LogInformation("--- Iniciando Carga de Dimensiones al Data Warehouse (AnalisisVentasDWH) ---");
 
-            var categoriasDict = dbData.Categorias.ToDictionary(c => c.IdCategoria, c => c.Nombre);
+            var categoriasDict = SafeGetCategoriasDict(dbData.Categorias);
 
             // 1. Cargar Dim_Fuente 
-            var fuentes = new List<DimFuente>
+            await SafeLoadDimensionAsync(async () =>
             {
-                new DimFuente { IdFuente = 1, NombreFuente = "Archivos CSV" },
-                new DimFuente { IdFuente = 2, NombreFuente = "API REST Externa" },
-                new DimFuente { IdFuente = 3, NombreFuente = "Base de Datos Relacional" }
-            };
-            await _dwhRepository.SaveDimFuenteAsync(fuentes);
-            _logger.LogInformation("Dim_Fuente cargada ({Count} fuentes)", fuentes.Count);
+                var fuentes = new List<DimFuente>
+                {
+                    new DimFuente { IdFuente = (int)FuenteDatosEnum.Csv, NombreFuente = "Archivos CSV" },
+                    new DimFuente { IdFuente = (int)FuenteDatosEnum.Api, NombreFuente = "API REST Externa" },
+                    new DimFuente { IdFuente = (int)FuenteDatosEnum.BaseDeDatos, NombreFuente = "Base de Datos Relacional" }
+                };
+                await _dwhRepository.SaveDimFuenteAsync(fuentes);
+            }, "Dim_Fuente");
 
-            // 2. Consolidar y Cargar Dim_Cliente (CSV + API + BD)
+            // 2. Consolidar y Cargar Dim_Cliente
+            await SafeLoadDimensionAsync(async () =>
+            {
+                var clientes = BuildClientes(csvData.Customers, apiData.Customers, dbData.Clientes, dbData.Sales);
+                await _dwhRepository.SaveDimClienteAsync(clientes);
+            }, "Dim_Cliente");
+
+            // 3. Consolidar y Cargar Dim_Producto
+            await SafeLoadDimensionAsync(async () =>
+            {
+                var productos = BuildProductos(csvData.Products, apiData.Products, dbData.Productos, dbData.Sales, categoriasDict);
+                await _dwhRepository.SaveDimProductoAsync(productos);
+            }, "Dim_Producto");
+
+            // 4. Generar y Cargar Dim_Tiempo
+            await SafeLoadDimensionAsync(async () =>
+            {
+                var tiempos = BuildTiempos(csvData.Orders, dbData.Sales);
+                await _dwhRepository.SaveDimTiempoAsync(tiempos);
+            }, "Dim_Tiempo");
+
+            _logger.LogInformation("==================================================================");
+            _logger.LogInformation(" CARGA DE DIMENSIONES AL DWH COMPLETADA");
+            _logger.LogInformation("==================================================================");
+        }
+
+        private async Task SafeLoadDimensionAsync(Func<Task> loadAction, string dimensionName)
+        {
+            try
+            {
+                await loadAction();
+                _logger.LogInformation("{Dimension} cargada exitosamente", dimensionName);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error al cargar {Dimension} en el DWH", dimensionName);
+            }
+        }
+
+        private Dictionary<int, string> SafeGetCategoriasDict(IEnumerable<Categoria> categorias)
+        {
+            try
+            {
+                return categorias.ToDictionary(c => c.IdCategoria, c => c.Nombre);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "No se pudieron mapear las categorías de la BD. Se usará categoría predeterminada.");
+                return new Dictionary<int, string>();
+            }
+        }
+
+        private static IEnumerable<DimCliente> BuildClientes(
+            IEnumerable<Customer> csvCustomers,
+            IEnumerable<ApiCustomer> apiCustomers,
+            IEnumerable<Cliente> dbClientes,
+            IEnumerable<HistoricalSale> sales)
+        {
             var dimClientes = new Dictionary<int, DimCliente>();
 
-            foreach (var c in csvData.Customers)
+            foreach (var c in csvCustomers)
             {
                 string fullName = $"{c.FirstName} {c.LastName}".Trim();
                 dimClientes[c.CustomerID] = new DimCliente
                 {
-                    IdCliente = c.CustomerID,
+                    IdCliente     = c.CustomerID,
                     NombreCliente = string.IsNullOrWhiteSpace(fullName) ? "Cliente Desconocido" : fullName,
-                    Email = c.Email,
-                    Pais = c.Country,
-                    Ciudad = c.City
+                    Email         = c.Email,
+                    Pais          = c.Country,
+                    Ciudad        = c.City
                 };
             }
 
-            foreach (var c in apiData.Customers)
+            foreach (var c in apiCustomers)
             {
                 dimClientes[c.IdCliente] = new DimCliente
                 {
-                    IdCliente = c.IdCliente,
+                    IdCliente     = c.IdCliente,
                     NombreCliente = string.IsNullOrWhiteSpace(c.Nombre) ? "Cliente API" : c.Nombre,
-                    Email = c.Email,
-                    Pais = c.Pais,
-                    Ciudad = c.Ciudad
+                    Email         = c.Email,
+                    Pais          = c.Pais,
+                    Ciudad        = c.Ciudad
                 };
             }
 
-            foreach (var c in dbData.Clientes)
+            foreach (var c in dbClientes)
             {
                 dimClientes[c.IdCliente] = new DimCliente
                 {
-                    IdCliente = c.IdCliente,
+                    IdCliente     = c.IdCliente,
                     NombreCliente = string.IsNullOrWhiteSpace(c.Nombre) ? $"Cliente DB {c.IdCliente}" : c.Nombre,
-                    Email = c.Email,
-                    Pais = string.IsNullOrWhiteSpace(c.Pais) ? "N/A" : c.Pais,
-                    Ciudad = string.IsNullOrWhiteSpace(c.Ciudad) ? "N/A" : c.Ciudad
+                    Email         = c.Email,
+                    Pais          = string.IsNullOrWhiteSpace(c.Pais)   ? "N/A" : c.Pais,
+                    Ciudad        = string.IsNullOrWhiteSpace(c.Ciudad) ? "N/A" : c.Ciudad
                 };
             }
 
-            foreach (var s in dbData.Sales)
+            foreach (var s in sales)
             {
                 if (!dimClientes.ContainsKey(s.CustomerId))
                 {
                     dimClientes[s.CustomerId] = new DimCliente
                     {
-                        IdCliente = s.CustomerId,
+                        IdCliente     = s.CustomerId,
                         NombreCliente = $"Cliente Historico {s.CustomerId}",
-                        Email = null,
-                        Pais = "N/A",
-                        Ciudad = "N/A"
+                        Email         = null,
+                        Pais          = "N/A",
+                        Ciudad        = "N/A"
                     };
                 }
             }
 
-            await _dwhRepository.SaveDimClienteAsync(dimClientes.Values);
-            _logger.LogInformation("Dim_Cliente cargada ({Count} clientes consolidados)", dimClientes.Count);
+            return dimClientes.Values;
+        }
 
-            // 3. Consolidar y Cargar Dim_Producto (CSV + API + BD)
+        private static IEnumerable<DimProducto> BuildProductos(
+            IEnumerable<Product> csvProducts,
+            IEnumerable<ApiProduct> apiProducts,
+            IEnumerable<Producto> dbProductos,
+            IEnumerable<HistoricalSale> sales,
+            Dictionary<int, string> categoriasDict)
+        {
             var dimProductos = new Dictionary<int, DimProducto>();
 
-            foreach (var p in csvData.Products)
+            foreach (var p in csvProducts)
             {
                 dimProductos[p.ProductID] = new DimProducto
                 {
-                    IdProducto = p.ProductID,
-                    NombreProducto = string.IsNullOrWhiteSpace(p.ProductName) ? "Producto Desconocido" : p.ProductName,
-                    Categoria = p.Category ?? "General",
+                    IdProducto           = p.ProductID,
+                    NombreProducto       = string.IsNullOrWhiteSpace(p.ProductName) ? "Producto Desconocido" : p.ProductName,
+                    Categoria            = p.Category ?? "General",
                     PrecioUnitarioActual = p.Price
                 };
             }
 
-            foreach (var p in apiData.Products)
+            foreach (var p in apiProducts)
             {
                 dimProductos[p.IdProducto] = new DimProducto
                 {
-                    IdProducto = p.IdProducto,
-                    NombreProducto = string.IsNullOrWhiteSpace(p.Nombre) ? "Producto API" : p.Nombre,
-                    Categoria = string.IsNullOrWhiteSpace(p.Categoria) ? "General" : p.Categoria,
+                    IdProducto           = p.IdProducto,
+                    NombreProducto       = string.IsNullOrWhiteSpace(p.Nombre) ? "Producto API" : p.Nombre,
+                    Categoria            = string.IsNullOrWhiteSpace(p.Categoria) ? "General" : p.Categoria,
                     PrecioUnitarioActual = p.Precio
                 };
             }
 
-            foreach (var p in dbData.Productos)
+            foreach (var p in dbProductos)
             {
                 string nombreCat = categoriasDict.TryGetValue(p.IdCategoria, out var catNombre) ? catNombre : "General";
                 dimProductos[p.IdProducto] = new DimProducto
                 {
-                    IdProducto = p.IdProducto,
-                    NombreProducto = string.IsNullOrWhiteSpace(p.Nombre) ? $"Producto DB {p.IdProducto}" : p.Nombre,
-                    Categoria = nombreCat,
+                    IdProducto           = p.IdProducto,
+                    NombreProducto       = string.IsNullOrWhiteSpace(p.Nombre) ? $"Producto DB {p.IdProducto}" : p.Nombre,
+                    Categoria            = nombreCat,
                     PrecioUnitarioActual = p.Precio
                 };
             }
 
-            foreach (var s in dbData.Sales)
+            foreach (var s in sales)
             {
                 if (!dimProductos.ContainsKey(s.ProductId))
                 {
                     dimProductos[s.ProductId] = new DimProducto
                     {
-                        IdProducto = s.ProductId,
-                        NombreProducto = $"Producto Historico {s.ProductId}",
-                        Categoria = "Historico",
-                        PrecioUnitarioActual = s.Quantity > 0 ? s.TotalPrice / s.Quantity : s.TotalPrice
+                        IdProducto           = s.ProductId,
+                        NombreProducto       = $"Producto Historico {s.ProductId}",
+                        Categoria            = "Historico",
+                        PrecioUnitarioActual = DwhExtensions.CalculateUnitPrice(s.Quantity, s.TotalPrice)
                     };
                 }
             }
 
-            await _dwhRepository.SaveDimProductoAsync(dimProductos.Values);
-            _logger.LogInformation("Dim_Producto cargada ({Count} productos consolidados)", dimProductos.Count);
+            return dimProductos.Values;
+        }
 
-            // 4. Generar y Cargar Dim_Tiempo
-            var fechas = csvData.Orders.Select(o => o.OrderDate.Date)
-                .Concat(dbData.Sales.Select(s => s.SaleDate.Date))
+        private static IEnumerable<DimTiempo> BuildTiempos(IEnumerable<Order> orders, IEnumerable<HistoricalSale> sales)
+        {
+            var fechas = orders.Select(o => o.OrderDate.Date)
+                .Concat(sales.Select(s => s.SaleDate.Date))
                 .Where(d => d != default)
-                .Distinct()  
+                .Distinct()
                 .ToList();
 
             if (!fechas.Any())
@@ -162,24 +230,18 @@ namespace AnalisisVentas.Worker.Loaders
             }
 
             var cultureEs = new CultureInfo("es-ES");
-            var dimTiempos = fechas.Select(dt => new DimTiempo
+            return fechas.Select(dt => new DimTiempo
             {
-                IdTiempo = int.Parse(dt.ToString("yyyyMMdd")),
-                Fecha = dt.Date,
-                Anio = dt.Year,
-                Mes = dt.Month,
-                Dia = dt.Day,
+                IdTiempo  = dt.ToIdTiempo(),
+                Fecha     = dt.Date,
+                Anio      = dt.Year,
+                Mes       = dt.Month,
+                Dia       = dt.Day,
                 Trimestre = (dt.Month - 1) / 3 + 1,
                 NombreMes = dt.ToString("MMMM", cultureEs),
                 DiaSemana = dt.ToString("dddd", cultureEs)
             }).ToList();
-
-            await _dwhRepository.SaveDimTiempoAsync(dimTiempos);
-            _logger.LogInformation("Dim_Tiempo cargada ({Count} registros de fechas)", dimTiempos.Count);
-
-            _logger.LogInformation("==================================================================");
-            _logger.LogInformation(" CARGA DE DIMENSIONES AL DWH COMPLETADA CON ÉXITO");
-            _logger.LogInformation("==================================================================");
         }
     }
 }
+

@@ -1,8 +1,9 @@
+using AnalisisVentas.Data.DTOs;
 using AnalisisVentas.Data.Entities.Db;
 
 namespace AnalisisVentas.Data.Interfaces
 {
-    public interface IDatabaseExtractor : IExtractor<(IEnumerable<HistoricalSale> Sales, IEnumerable<Cliente> Clientes, IEnumerable<Producto> Productos, IEnumerable<Categoria> Categorias)>
+    public interface IDatabaseExtractor : IExtractor<DbExtractionResult>
     {
         Task<IEnumerable<HistoricalSale>> ExtractHistoricalSalesAsync();
         Task<IEnumerable<Cliente>> ExtractClientesAsync();
